@@ -126,10 +126,14 @@ export type GetCodeFromWebsiteParams = {
   prompt?: string;
   images?: Array<{ url: string }>;
   dsId?: string;
+  /** @deprecated Accepted and ignored: no website styling uses these options anymore. */
   htmlOptimizations?: GetCodeFromWebsiteHTMLOptimizations;
   subpages?: WebsiteSubpage[];
 
-  // Experimental options, will change in the future.
+  /**
+   * @deprecated Accepted and ignored: React with `tailwind` styling always runs the React v2 engine, and React with
+   * `vanilla_css` keeps the site's own CSS.
+   */
   experimental_useNewReactEngine?: boolean;
 };
 
@@ -173,6 +177,13 @@ export type GetCodeFromWebsiteHandler =
 export type GetCodeFromWebsiteSettings = BaseSettings & {
   language?: "typescript";
   framework: "react" | "html";
+  /**
+   * - `vanilla_css`: the site's own HTML and CSS, for React (as components) and HTML. Subpages become pages of the
+   *   project (HTML) or routes (React).
+   * - `tailwind`: Tailwind CSS classes.
+   * - `inline_styles`: inline styles (HTML). For React it is generated with Tailwind CSS.
+   * - `semantic_css`: deprecated, generated as `vanilla_css`.
+   */
   styling: "tailwind" | "inline_styles" | "vanilla_css" | "semantic_css";
   uiLibrary?: "shadcn";
 };
