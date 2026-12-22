@@ -1,6 +1,6 @@
 {
   "name": "@animaapp/anima-sdk-react",
-  "version": "0.27.0",
+  "version": "0.27.1",
   "type": "module",
   "description": "Anima's JavaScript utilities library",
   "author": "Anima App, Inc.",
@@ -31,7 +31,7 @@
     "swr": "^2.3.3"
   },
   "peerDependencies": {
-    "@animaapp/anima-sdk": "workspace:*",
+    "@animaapp/anima-sdk": ">=0.27.0 <1.0.0",
     "react": "^17.x.x || ^18.x.x || ^19.x.x"
   },
   "devDependencies": {
