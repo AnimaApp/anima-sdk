@@ -387,10 +387,12 @@ export class Anima {
   ) {
     let design: GetFileResponse | undefined;
     try {
+      // Only the selected nodes: the whole file can take over a minute to download.
       design = await this.#figmaRestApi
         .withOptions({ token: params.figmaToken, abortSignal: signal })
         .getFile({
           fileKey: params.fileKey,
+          nodeIds: params.nodesId,
         });
     } catch (error) {
       if (error instanceof Error && error.name === "AbortError") {
