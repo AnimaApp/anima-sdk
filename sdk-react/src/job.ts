@@ -53,6 +53,8 @@ type StreamMessageByType<T extends StreamCodgenMessage["type"]> = Extract<
 
 const MAX_RETRIES_AFTER_ERROR = 10; // How many times can we tolerate transient errors before terminating the request
 
+const ASSET_DOWNLOAD_TIMEOUT_MS = 60_000; // A stuck image must not keep the job from finishing
+
 type LocalAssetsStorage =
   | { strategy: "local"; path: string }
   | { strategy: "local"; filePath: string; referencePath: string };
@@ -457,7 +459,9 @@ const downloadResultAssets = async <T extends UseAnimaParams = UseAnimaParams>(
 
     const downloadAssetsPromises = result.assets.map(
       async (asset: { name: string; url: string }) => {
-        const response = await fetch(asset.url);
+        const response = await fetch(asset.url, {
+          signal: AbortSignal.timeout(ASSET_DOWNLOAD_TIMEOUT_MS),
+        });
         if (!response.ok) {
           throw new Error(
             `Failed to download the asset "${asset.name}" (status ${response.status})`
