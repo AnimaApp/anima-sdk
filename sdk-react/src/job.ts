@@ -390,8 +390,12 @@ export const createJob = async <T extends UseAnimaParams = UseAnimaParams>(
       return { result: null, error };
     }
 
+    // The job is done. Close the stream before downloading the assets, otherwise `EventSource`
+    // reconnects while we wait and sends the request again, which starts a second job.
+    es.close();
+
     const result = structuredClone(rawResult);
-    downloadResultAssets(result, initialParams);
+    await downloadResultAssets(result, initialParams);
 
     return { result, error: null };
   } finally {
@@ -429,8 +433,12 @@ export const attachJob = async <T extends UseAnimaParams = UseAnimaParams>(
       return { result: null, error };
     }
 
+    // The job is done. Close the stream before downloading the assets, otherwise `EventSource`
+    // reconnects while we wait and sends the request again, which starts a second job.
+    es.close();
+
     const result = structuredClone(rawResult);
-    downloadResultAssets(result, initialParams);
+    await downloadResultAssets(result, initialParams);
 
     return { result, error: null };
   } finally {
@@ -450,6 +458,11 @@ const downloadResultAssets = async <T extends UseAnimaParams = UseAnimaParams>(
     const downloadAssetsPromises = result.assets.map(
       async (asset: { name: string; url: string }) => {
         const response = await fetch(asset.url);
+        if (!response.ok) {
+          throw new Error(
+            `Failed to download the asset "${asset.name}" (status ${response.status})`
+          );
+        }
         const buffer = await response.arrayBuffer();
         return {
           assetName: asset.name,
@@ -471,6 +484,8 @@ const downloadResultAssets = async <T extends UseAnimaParams = UseAnimaParams>(
           content: base64,
           isBinary: true,
         };
+      } else {
+        console.warn("Could not download an asset", assetPromise.reason);
       }
     }
   }
