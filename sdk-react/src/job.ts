@@ -51,7 +51,7 @@ type StreamMessageByType<T extends StreamCodgenMessage["type"]> = Extract<
   { type: T }
 >;
 
-const MAX_RETRIES_AFTER_ERROR = 10; // How many times can we tolerate transient errors before terminating the request
+const MAX_RETRIES_AFTER_ERROR = 10; // How many times in a row can we tolerate transient errors before terminating the request
 
 const ASSET_DOWNLOAD_TIMEOUT_MS = 60_000; // A stuck image must not keep the job from finishing
 
@@ -94,13 +94,26 @@ const getAssetsLocalStrategyParams = (
   };
 };
 
+type StreamErrorPayload = StreamMessageByType<"error">["payload"];
+
+// Our server lost its own connection to the API. The job itself may still be running.
+const isUpstreamConnectionLoss = (payload: StreamErrorPayload | undefined) =>
+  payload?.name === "Connection" ||
+  (payload?.name === "TypeError" &&
+    ["terminated", "fetch failed"].includes(payload.message));
+
 const subscribeToJobStream = ({
-  es,
-  lastFetchResponse,
+  url,
+  method,
+  body,
+  getReconnectUrl,
   stateUpdated,
 }: {
-  es: EventSource;
-  lastFetchResponse: ReturnType<typeof fetch> | undefined;
+  url: string;
+  method: string;
+  body: string;
+  /** Where to resume the job after a dropped connection. `null` if it can't be resumed. */
+  getReconnectUrl: (jobSessionId: string | null) => string | null;
   stateUpdated: (state: CodegenState) => void;
 }) => {
   const state = structuredClone(initialProgress);
@@ -112,6 +125,62 @@ const subscribeToJobStream = ({
     error: CodegenError | null;
   }>((resolve, reject) => {
     const result: Partial<AnimaSDKResult> = {};
+    let settled = false;
+    let isFirstRequest = true;
+    let errorCount = 0;
+    let lastResponse: Response | undefined;
+
+    // TODO: We have two workarounds here because of limitations on the `eventsource` package:
+    // 1. We need to use the `fetch` function from the `EventSource` constructor to send the request with the correct method and body (https://github.com/EventSource/eventsource/issues/316#issuecomment-2525315835).
+    // 2. We need to store the last response to read the body of a failed one, since it isn't exported by the package (https://github.com/EventSource/eventsource/blob/8aa7057bccd7fb819372a3b2c1292e7b53424d52/src/EventSource.ts#L348-L376)
+    // We might need to use other library, or do it from our self, to improve the code quality.
+    const es = new EventSource(url, {
+      fetch: async (_url, init) => {
+        // `EventSource` calls this again to reconnect. Only the first call may use `url`:
+        // sending a create request again could start, and bill, a second job.
+        const isReconnect = !isFirstRequest;
+        isFirstRequest = false;
+
+        const target = isReconnect ? getReconnectUrl(state.jobSessionId) : url;
+        if (!target) {
+          throw new Error("The job can't be resumed");
+        }
+
+        const response = await fetch(target, {
+          ...init,
+          method: isReconnect ? "POST" : method,
+          body,
+        });
+
+        // `EventSource` gives up on any HTTP error, but the server may be back in a moment. Throwing makes it try again.
+        if (
+          isReconnect &&
+          (response.status === 429 || response.status >= 500)
+        ) {
+          throw new Error(`Could not reconnect (status ${response.status})`);
+        }
+
+        lastResponse = response;
+        return response;
+      },
+    });
+
+    const fail = (
+      error: CodegenError,
+      status: "error" | "aborted" = "error"
+    ) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      es.close();
+
+      state.status = status;
+      state.error = error;
+      stateUpdated({ ...state });
+
+      resolve({ result: null, error });
+    };
 
     // Add specific event listeners
     es.addEventListener("set_job_type", (event) => {
@@ -123,6 +192,9 @@ const subscribeToJobStream = ({
     });
 
     es.addEventListener("start", (event) => {
+      // The server sends this first when we resume a job, so the connection works again.
+      errorCount = 0;
+
       const message = JSON.parse(event.data) as StreamMessageByType<"start">;
       result.sessionId = message.sessionId;
 
@@ -159,17 +231,7 @@ const subscribeToJobStream = ({
     });
 
     es.addEventListener("aborted", () => {
-      const error = new CodegenError({ name: "Aborted", reason: "Unknown" });
-
-      state.status = "aborted";
-      state.result = null;
-      state.error = error;
-      stateUpdated({ ...state });
-
-      resolve({
-        result: null,
-        error,
-      });
+      fail(new CodegenError({ name: "Aborted", reason: "Unknown" }), "aborted");
     });
 
     es.addEventListener("generating_code", (event) => {
@@ -182,20 +244,13 @@ const subscribeToJobStream = ({
 
       if (message.payload.status === "failure") {
         const errorContent = message.payload.files?.error?.content;
-        const codegenError = new CodegenError({
-          name: "Generation failed",
-          reason: "Code generation failed",
-          detail: errorContent
-        });
-
-        state.status = "error";
-        state.error = codegenError;
-        stateUpdated({ ...state });
-
-        resolve({
-          result: null,
-          error: codegenError,
-        });
+        fail(
+          new CodegenError({
+            name: "Generation failed",
+            reason: "Code generation failed",
+            detail: errorContent,
+          })
+        );
         return;
       }
 
@@ -245,99 +300,96 @@ const subscribeToJobStream = ({
       result.assets = message.payload.assets;
     });
 
-    let errorCount = 0;
-
-    // TODO: For some reason, we receive errors even after the `done` event is triggered.
-    es.addEventListener("error", async (error: ErrorEvent | MessageEvent) => {
-      if (!lastFetchResponse) {
+    es.addEventListener("error", async (event: ErrorEvent | MessageEvent) => {
+      if (settled) {
         return;
       }
 
-      // Check if the fetch is ok.
-      // If it is't, then the request failed before creating the job and we should terminate the request.
-      const response = await lastFetchResponse;
-      if (!response.ok) {
+      // The server says that the job failed. That is final, whatever the error is called.
+      if (event instanceof MessageEvent) {
+        let payload: StreamErrorPayload | undefined;
+        try {
+          payload = JSON.parse(event.data).payload;
+        } catch {}
+
+        if (
+          isUpstreamConnectionLoss(payload) &&
+          getReconnectUrl(state.jobSessionId)
+        ) {
+          // The server closes the stream next, which is handled below as a dropped connection.
+          return;
+        }
+
+        fail(
+          new CodegenError({
+            name: payload?.name ?? "Unknown error",
+            reason: payload?.message ?? "Unknown",
+            status: payload?.status,
+            detail: payload?.detail,
+          })
+        );
+        return;
+      }
+
+      // The request was refused, for example because the job is not running anymore.
+      if (lastResponse && !lastResponse.ok) {
+        const { status } = lastResponse;
         let errorMessage = "";
         try {
-          errorMessage = await response.text();
+          errorMessage = await lastResponse.text();
           const errorPayloadJson = JSON.parse(errorMessage);
           if (errorPayloadJson?.payload?.message) {
             errorMessage = errorPayloadJson.payload.message;
           }
         } catch {}
 
-        reject(
-          new CodegenError({
-            name: "Request failed",
-            // eslint-disable-next-line @typescript-eslint/no-explicit-any
-            reason: errorMessage as any,
-            status: response.status,
-          })
-        );
-        es.close();
+        const error = new CodegenError({
+          name: "Request failed",
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          reason: errorMessage as any,
+          status,
+        });
 
+        if (state.jobSessionId) {
+          fail(error);
+        } else {
+          settled = true;
+          reject(error);
+        }
         return;
       }
 
+      // The connection dropped. `EventSource` connects again by itself, unless we close it.
+      errorCount++;
       console.warn(
-        `Experienced error during code generation (attempt ${errorCount + 1} / ${MAX_RETRIES_AFTER_ERROR})`,
-        error
+        `Lost the connection during code generation (attempt ${errorCount} / ${MAX_RETRIES_AFTER_ERROR})`,
+        event
       );
 
-      let errorPayload: StreamMessageByType<"error"> | undefined;
-
-      // If true, then there's no point into keeping the event handler alive for retries.
-      let isUnrecoverableError = false;
-
-      if (error instanceof MessageEvent) {
-        try {
-          errorPayload = JSON.parse(error.data);
-        } catch {}
-      }
-
       if (
-        errorPayload?.payload?.name === "Task Crashed" ||
-        errorPayload?.payload?.name === "TimeoutError" ||
-        errorPayload?.payload?.name === "Error" ||
-        errorPayload?.payload?.name === "Unknown error"
+        es.readyState === es.CLOSED ||
+        !getReconnectUrl(state.jobSessionId) ||
+        errorCount > MAX_RETRIES_AFTER_ERROR
       ) {
-        isUnrecoverableError = true;
-      }
-
-      const codegenError = new CodegenError({
-        name: errorPayload?.payload.name ?? "Unknown error",
-        reason: errorPayload?.payload.message ?? "Unknown",
-        status: errorPayload?.payload.status,
-        detail: errorPayload?.payload.detail,
-      });
-
-      errorCount++;
-
-      // It could happen that transient network errors cause the "error" event to be triggered temporarily.
-      // In these cases, we ignore the error and retry the request, unless it's an unrecoverable error.
-      let shouldTerminateRequest = false;
-      if (errorCount > MAX_RETRIES_AFTER_ERROR) {
-        console.error("Experienced too many errors, terminating request");
-        shouldTerminateRequest = true;
-      } else if (isUnrecoverableError) {
-        console.error("Experienced unrecoverable error, terminating request");
-        shouldTerminateRequest = true;
-      }
-
-      if (shouldTerminateRequest) {
-        state.status = "error";
-        state.error = codegenError;
-        stateUpdated({ ...state });
-
-        resolve({
-          result: null,
-          error: codegenError,
-        });
+        fail(
+          new CodegenError({
+            name: "Connection",
+            reason: "Connection closed before the 'done' message",
+          })
+        );
       }
     });
 
     es.addEventListener("done", (event) => {
+      if (settled) {
+        return;
+      }
+
       const message = JSON.parse(event.data) as StreamMessageByType<"done">;
+      settled = true;
+      // Close the stream now, otherwise `EventSource` reconnects once the server ends it.
+      es.close();
+
       result.tokenUsage = message.payload.tokenUsage;
       result.sessionId = message.payload.sessionId;
 
@@ -354,7 +406,8 @@ export const createJob = async <T extends UseAnimaParams = UseAnimaParams>(
   url: string,
   method: string,
   params: T,
-  stateUpdated: (state: CodegenState) => void
+  stateUpdated: (state: CodegenState) => void,
+  jobsUrl?: string
 ) => {
   const initialParams = structuredClone(params);
 
@@ -365,44 +418,23 @@ export const createJob = async <T extends UseAnimaParams = UseAnimaParams>(
     params.assetsStorage = { strategy: "external", url: referencePath };
   }
 
-  // TODO: We have two workarounds here because of limitations on the `eventsource` package:
-  // 1. We need to use the `fetch` function from the `EventSource` constructor to send the request with the correct method and body (https://github.com/EventSource/eventsource/issues/316#issuecomment-2525315835).
-  // 2. We need to store the last fetch response to handle errors to read its body response, since it isn't expoted by the package (https://github.com/EventSource/eventsource/blob/8aa7057bccd7fb819372a3b2c1292e7b53424d52/src/EventSource.ts#L348-L376)
-  // We might need to use other library, or do it from our self, to improve the code quality.
-  let lastFetchResponse: ReturnType<typeof fetch> | undefined;
-  const es = new EventSource(url, {
-    fetch: (url, init) => {
-      lastFetchResponse = fetch(url, {
-        ...init,
-        method,
-        body: JSON.stringify(params),
-      });
-      return lastFetchResponse;
-    },
+  const { result: rawResult, error } = await subscribeToJobStream({
+    url,
+    method,
+    body: JSON.stringify(params),
+    getReconnectUrl: (jobSessionId) =>
+      jobsUrl && jobSessionId ? `${jobsUrl}/${jobSessionId}` : null,
+    stateUpdated,
   });
 
-  try {
-    const { result: rawResult, error } = await subscribeToJobStream({
-      es,
-      lastFetchResponse,
-      stateUpdated,
-    });
-
-    if (error || !rawResult) {
-      return { result: null, error };
-    }
-
-    // The job is done. Close the stream before downloading the assets, otherwise `EventSource`
-    // reconnects while we wait and sends the request again, which starts a second job.
-    es.close();
-
-    const result = structuredClone(rawResult);
-    await downloadResultAssets(result, initialParams);
-
-    return { result, error: null };
-  } finally {
-    es.close();
+  if (error || !rawResult) {
+    return { result: null, error };
   }
+
+  const result = structuredClone(rawResult);
+  await downloadResultAssets(result, initialParams);
+
+  return { result, error: null };
 };
 
 export const attachJob = async <T extends UseAnimaParams = UseAnimaParams>(
@@ -412,40 +444,22 @@ export const attachJob = async <T extends UseAnimaParams = UseAnimaParams>(
 ) => {
   const initialParams = structuredClone(params);
 
-  let lastFetchResponse: ReturnType<typeof fetch> | undefined;
-  const es = new EventSource(url, {
-    fetch: (url, init) => {
-      lastFetchResponse = fetch(url, {
-        ...init,
-        method: "POST",
-        body: JSON.stringify(params),
-      });
-      return lastFetchResponse;
-    },
+  const { result: rawResult, error } = await subscribeToJobStream({
+    url,
+    method: "POST",
+    body: JSON.stringify(params),
+    getReconnectUrl: () => url,
+    stateUpdated,
   });
 
-  try {
-    const { result: rawResult, error } = await subscribeToJobStream({
-      es,
-      lastFetchResponse,
-      stateUpdated,
-    });
-
-    if (error || !rawResult) {
-      return { result: null, error };
-    }
-
-    // The job is done. Close the stream before downloading the assets, otherwise `EventSource`
-    // reconnects while we wait and sends the request again, which starts a second job.
-    es.close();
-
-    const result = structuredClone(rawResult);
-    await downloadResultAssets(result, initialParams);
-
-    return { result, error: null };
-  } finally {
-    es.close();
+  if (error || !rawResult) {
+    return { result: null, error };
   }
+
+  const result = structuredClone(rawResult);
+  await downloadResultAssets(result, initialParams);
+
+  return { result, error: null };
 };
 
 const downloadResultAssets = async <T extends UseAnimaParams = UseAnimaParams>(

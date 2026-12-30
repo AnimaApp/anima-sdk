@@ -343,6 +343,10 @@ export class Anima {
                 });
               }
 
+              case "aborted": {
+                throw new CodegenError({ name: "Aborted", reason: "Unknown" });
+              }
+
               case "done": {
                 result.tokenUsage = (data as any).payload.tokenUsage;
                 result.sessionId = (data as any).payload.sessionId;

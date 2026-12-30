@@ -59,19 +59,7 @@ function createGenerationStream<
     start(controller) {
       generateMethod
         .call(anima, params, (message: any) => {
-          if (message.type === "error") {
-            // TODO: It's a dead code. It's never reached, since all errors are thrown.
-            // controller.enqueue({
-            //   type: "error",
-            //   payload: { message: message.payload.reason },
-            // });
-          } else {
-            controller.enqueue(message);
-          }
-
-          if (message.type === "aborted" || message.type === "error") {
-            controller.close();
-          }
+          controller.enqueue(message);
         })
         .then((_result) => {
           controller.enqueue({
@@ -84,6 +72,12 @@ function createGenerationStream<
           controller.close();
         })
         .catch((error) => {
+          if (error?.name === "Aborted") {
+            controller.enqueue({ type: "aborted" } as any);
+            controller.close();
+            return;
+          }
+
           controller.enqueue({
             type: "error",
             payload: {
