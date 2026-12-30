@@ -99,7 +99,17 @@ export function AnimaSdkProvider({ figmaRestApi, f2cUrl, l2cUrl, p2cUrl, jobsUrl
 
     try {
       const url = mappingJobTypeToUrl[type];
-      const { result } = await sdkCreateJob(url, 'POST', params, (newState) => setRawState(newState));
+      let jobSessionId: string | null = null;
+      const { result, error } = await sdkCreateJob(
+        url,
+        'POST',
+        params,
+        (newState) => {
+          jobSessionId = newState.jobSessionId;
+          setRawState(newState);
+        },
+        jobsUrl
+      );
 
       if (result) {
         const sessionId = result.sessionId;
@@ -118,6 +128,11 @@ export function AnimaSdkProvider({ figmaRestApi, f2cUrl, l2cUrl, p2cUrl, jobsUrl
         }));
 
         return;
+      }
+
+      // It failed before the job had an id, so the caller has no job to follow.
+      if (error && !jobSessionId) {
+        throw error;
       }
     } catch (e) {
       currentJobType.current = null;
@@ -146,11 +161,11 @@ export function AnimaSdkProvider({ figmaRestApi, f2cUrl, l2cUrl, p2cUrl, jobsUrl
 
     try {
       const url = `${jobsUrl}/${sessionId}`;
-      const { result } = await sdkAttachJob(
-        url,
-        params,
-        (newState) => setRawState(newState)
-      );
+      let jobSessionId: string | null = null;
+      const { result, error } = await sdkAttachJob(url, params, (newState) => {
+        jobSessionId = newState.jobSessionId;
+        setRawState(newState);
+      });
 
       if (result) {
         const files = result.files;
@@ -166,6 +181,12 @@ export function AnimaSdkProvider({ figmaRestApi, f2cUrl, l2cUrl, p2cUrl, jobsUrl
           files,
           progressMessages: rawState.progressMessages,
         }));
+
+        return;
+      }
+
+      if (error && !jobSessionId) {
+        throw error;
       }
     } catch (e) {
       const errorMessage = e instanceof Error ? e.message : 'Unknown error';
@@ -191,7 +212,7 @@ export function AnimaSdkProvider({ figmaRestApi, f2cUrl, l2cUrl, p2cUrl, jobsUrl
       return;
     }
 
-    if (rawState.status === 'error') {
+    if (rawState.status === 'error' || rawState.status === 'aborted') {
       const error = rawState.error ?? new UnknownCodegenError();
 
       setJob((job) => ({
